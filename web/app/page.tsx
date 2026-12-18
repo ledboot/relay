@@ -69,6 +69,7 @@ export default function Home() {
   const [active, setActive] = useState("");
   const [order, setOrder] = useState<Order | null>(null);
   const [busy, setBusy] = useState(false);
+  const [canceling, setCanceling] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
   // watching 表示页面正在自动接收；expiry 是展示用的到期时间（接码），until 是本页
@@ -114,7 +115,7 @@ export default function Home() {
     return d as Order;
   }
   async function redeem() {
-    if (!key.trim()) return;
+    if (!key.trim() || busy || canceling) return;
     setBusy(true);
     setError("");
     setOrder(null);
@@ -133,7 +134,7 @@ export default function Home() {
   }
   // 继续接收：先取一次最新状态（暂停期间的短信也在服务端），再开一个新窗口。
   async function resume() {
-    if (!active || busy) return;
+    if (!active || busy || canceling) return;
     setBusy(true);
     setError("");
     try {
@@ -146,16 +147,49 @@ export default function Home() {
       setBusy(false);
     }
   }
-  // 退出只结束本页的接收；租用号码和已收短信都保留在服务端，重新输入密钥即可查看。
-  function exit() {
+  function clearSession() {
     setWatching(false);
     setOrder(null);
     setActive("");
     setKey("");
     setError("");
   }
+  // 退出本次接收：一次性接码等待中会同步取消上游订单，租用或其它状态只清理本页接收。
+  async function exit() {
+    if (busy || canceling) return;
+    if (!rental && order?.state === "waiting" && active) {
+      setCanceling(true);
+      setError("");
+      try {
+        const d = await request("cancel", active);
+        setWatching(false);
+        setOrder(d);
+      } catch (e) {
+        const msg = (e as Error).message;
+        try {
+          const latest = await request("status", active);
+          setOrder(latest);
+          if (latest.state === "canceled") {
+            setWatching(false);
+            setError("");
+          } else if (latest.state !== "waiting") {
+            setWatching(false);
+            setError(msg);
+          } else {
+            setError(msg);
+          }
+        } catch {
+          setError(msg);
+        }
+      } finally {
+        setCanceling(false);
+      }
+      return;
+    }
+    clearSession();
+  }
   useEffect(() => {
-    if (!active || !watching) return;
+    if (!active || !watching || canceling) return;
     if (order?.state !== "waiting" && order?.state !== "rental_active") return;
     let live = true;
     const t = setInterval(async () => {
@@ -173,7 +207,7 @@ export default function Home() {
       live = false;
       clearInterval(t);
     };
-  }, [active, watching, order?.state]);
+  }, [active, watching, canceling, order?.state]);
   useEffect(() => {
     if (!watching) return;
     setTick(serverNow());
@@ -185,11 +219,13 @@ export default function Home() {
   }, [watching, until, tick]);
   async function retry() {
     // 用已兑换的密钥重试，不受输入框后续修改影响。
-    if (!active || busy) return;
+    if (!active || busy || canceling) return;
     setBusy(true);
     setError("");
     try {
-      setOrder(await request("redeem", active));
+      const d = await request("redeem", active);
+      setOrder(d);
+      watchFor(d);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -274,7 +310,7 @@ export default function Home() {
               required
               maxLength={100}
             />
-            <button className="primary" disabled={busy || !key.trim()}>
+            <button className="primary" disabled={busy || canceling || !key.trim()}>
               {busy ? (
                 <LoaderCircle className="spin" size={18} />
               ) : (
@@ -412,7 +448,7 @@ export default function Home() {
                     已暂停自动接收，页面不再请求上游。暂停期间收到的短信仍在号码上，继续后即可看到。
                   </p>
                   <div className="actions">
-                    <button className="primary" onClick={resume} disabled={busy}>
+                    <button className="primary" onClick={resume} disabled={busy || canceling}>
                       {busy ? (
                         <LoaderCircle className="spin" size={18} />
                       ) : (
@@ -420,16 +456,28 @@ export default function Home() {
                       )}{" "}
                       {busy ? "正在查询…" : "继续接收"}
                     </button>
-                    <button className="secondary" onClick={exit} disabled={busy}>
-                      退出
+                    <button className="secondary" onClick={exit} disabled={busy || canceling}>
+                      {!rental && canceling ? (
+                        <>
+                          <LoaderCircle className="spin" size={17} /> 正在取消订单…
+                        </>
+                      ) : (
+                        "退出"
+                      )}
                     </button>
                   </div>
                 </div>
               )}
               {watching && (order.state === "waiting" || order.state === "rental_active") && (
                 <div className="actions">
-                  <button className="secondary" onClick={exit} disabled={busy}>
-                    退出本次接收
+                  <button className="secondary" onClick={exit} disabled={busy || canceling}>
+                    {!rental && canceling ? (
+                      <>
+                        <LoaderCircle className="spin" size={17} /> 正在取消订单…
+                      </>
+                    ) : (
+                      "退出本次接收"
+                    )}
                   </button>
                 </div>
               )}
@@ -437,7 +485,7 @@ export default function Home() {
                 <div className="retry">
                   <p className="muted">本次号码已超时，未收到验证码。</p>
                   <p>你的 CD Key 仍然有效，可以直接重新兑换一个新号码。</p>
-                  <button className="primary" onClick={retry} disabled={busy}>
+                  <button className="primary" onClick={retry} disabled={busy || canceling}>
                     {busy ? (
                       <LoaderCircle className="spin" size={18} />
                     ) : (
@@ -448,7 +496,25 @@ export default function Home() {
                 </div>
               )}
               {order.state === "refunded" && <p>上游订单已退款，请联系管理员处理卡密。</p>}
-              {order.state === "canceled" && <p>号码申请已取消，请联系管理员处理。</p>}
+              {order.state === "canceled" && (
+                <div className="retry">
+                  <p className="muted">本次号码已取消，上游订单已同步取消。</p>
+                  <p>你的 CD Key 仍然有效，可以直接重新兑换一个新号码。</p>
+                  <div className="actions">
+                    <button className="primary" onClick={retry} disabled={busy || canceling}>
+                      {busy ? (
+                        <LoaderCircle className="spin" size={18} />
+                      ) : (
+                        <RefreshCw size={17} />
+                      )}{" "}
+                      {busy ? "正在重新申请号码…" : "重新兑换"}
+                    </button>
+                    <button className="secondary" onClick={clearSession} disabled={busy || canceling}>
+                      退出
+                    </button>
+                  </div>
+                </div>
+              )}
               {order.state === "reported" && <p>该号码已举报，请联系管理员处理。</p>}
               {order.state === "expired" && (
                 <p>本次号码已结束且未收到短信，请联系管理员处理。</p>

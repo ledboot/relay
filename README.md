@@ -25,6 +25,7 @@ cd ..
 - 收到非空短信或验证码后核销；重复兑换返回原订单，不再次购买。
 - 申请时保存 `allocating` 状态，以密钥哈希作为固定 `Idempotency-Key`。请求级超时或数据库保存失败可再次兑换，重启后仍沿用同一购买标识。
 - 上游判定接码超时（`timed_out`，即这次没有收到验证码）时 CD Key 仍然有效：再次兑换会为该密钥购买一个新号码，最多 `MAX_RETRIES` 次（默认 1，`0` 表示关闭重试）。重试使用按次数派生的 `Idempotency-Key`，中断后可续购且不会重复扣费；次数用完后返回 409，转管理员补发。重新兑换会替换 `reservation_id`，被放弃的那次订单若之后才收到短信回调，将无法再匹配到该密钥。
+- 等待短信期间，用户可在前台点击「退出本次接收」（或暂停后的「退出」）主动取消当前接码订单：后端同步调用上游 `POST /api/pub/v2/verifications/{id}/cancel`，取消成功后将状态更新为 `canceled`；若上游拒绝（例如短信刚到达或暂不可取消），先从上游刷新真实状态再决定是否可取消。`canceled` 状态的接码 CD Key 仍然有效，可直接点击「重新兑换」购买新号码，且取消重兑**不计入 `MAX_RETRIES` 上限**（每次取消后使用独立派生的 `Idempotency-Key`）。租用订单的退出只结束本页接收，不取消上游订单。
 - 号码过期或取消且无短信标记 `expired`，不自动发起新的付费购买；由管理员核查后另发新密钥。上游拒绝申请或幂等购买过期的密钥会保留申请中状态，也需管理员核查后补发，避免在结果不明确时再次扣费。取消、退款和举报同样不自动重试。上游以 400/403/404 明确拒绝的申请（价格上限、无库存等）与非确定性的超时分开报告，前者提示联系管理员，后者提示稍后重新兑换，重试同一请求不会再失败一次。
 - 并非所有平台始终有库存，平台名称由上游返回，目标平台是否接受号码由该平台决定。
 
@@ -47,7 +48,7 @@ cd ..
 - 接码：会话跟着号码有效期（`endsAt`），最多再看 15 分钟，再宽限 `VERIFICATION_GRACE_SECONDS`（2 分钟）等上游把超时状态同步回来；页面每 6 秒查询一次。
 - 两条提示分开展示：接码只显示「号码有效期剩余 mm:ss」倒计时；租用同时显示「有效期至 <日期时间>」（有效期以天计）和「本页自动接收剩余 mm:ss」。
 - 会话到期后页面停止请求上游，显示「已暂停自动接收…」，并提供「继续接收」（重新取一次最新状态并开一个新窗口）与「退出」（结束本页接收，回到输入密钥的界面）。
-- 「退出」只结束本页的接收：号码与状态在服务端，短信在上游，重新输入同一枚密钥即可看到。
+- 「退出」对租用订单只结束本页接收：号码与状态在服务端，短信在上游，重新输入同一枚密钥即可看到。对等待中的一次性接码订单，「退出本次接收」与暂停后的「退出」会调用 `POST /api/cancel` 同步取消上游订单，并在本页直接提供「重新兑换」与「退出」。
 - 倒计时用响应头的 `Date` 校正浏览器时钟：客户端时钟不准时倒计时仍然正确，而不是虚高或变成负数。
 
 后台的补偿扫描按需分配：接码要等短信，每 15 秒扫一次进行中的接码订单；租用唯一会变的是到期，且短信由前台轮询和 webhook 写入，所以租用走 5 分钟一次的慢扫，避免为无人在等的号码反复请求上游。
@@ -76,7 +77,7 @@ docker compose up -d --build
 
 前端绑定宿主机 `127.0.0.1:3000`；API 不发布端口，数据库持久化到 `relay-data` 卷。使用已有反向代理提供 HTTPS 并转发到前端。代理请求体限制建议 64 KiB，读取超时至少 60 秒。只有反向代理**覆盖而不是直接信任客户端**的 `X-Forwarded-For` 时才启用 `TRUST_PROXY=true`；否则所有请求共用一个客户端身份。用户接口不受此影响，见下面的限流说明。生产环境不要公开 Go 端口，避免绕过可信代理边界。
 
-限流分两层。`/api/redeem` 和 `/api/status` 按 **CD Key 哈希**分桶，额度由 `KEY_RATE_LIMIT_PER_MIN` 控制（默认 120）；前端每 6 秒轮询一次约消耗 10，因此每枚密钥有十倍余量，且移动运营商 CGNAT 下共用出口 IP 的客户互不干扰。其余请求（管理接口、读不到密钥的请求、以及超过身份表上限后新出现的身份）按客户端身份分桶，额度由 `RATE_LIMIT_PER_MIN` 控制（默认 120）。身份表上限 50000，超出后新身份并入客户端桶，避免随机密钥撑爆内存。以每分钟 120 次、每次轮询 6 秒计算，旧的全站共享策略只能支持约 12 个同时等待短信的客户，因此不要把用户接口改回按客户端身份限流。修改后重启 API，或 `docker compose up -d --force-recreate`。
+限流分两层。`/api/redeem`、`/api/status` 和 `/api/cancel` 按 **CD Key 哈希**分桶，额度由 `KEY_RATE_LIMIT_PER_MIN` 控制（默认 120）；前端每 6 秒轮询一次约消耗 10，因此每枚密钥有十倍余量，且移动运营商 CGNAT 下共用出口 IP 的客户互不干扰。其余请求（管理接口、读不到密钥的请求、以及超过身份表上限后新出现的身份）按客户端身份分桶，额度由 `RATE_LIMIT_PER_MIN` 控制（默认 120）。身份表上限 50000，超出后新身份并入客户端桶，避免随机密钥撑爆内存。以每分钟 120 次、每次轮询 6 秒计算，旧的全站共享策略只能支持约 12 个同时等待短信的客户，因此不要把用户接口改回按客户端身份限流。修改后重启 API，或 `docker compose up -d --force-recreate`。
 
 环境配置更新后执行 `docker compose up -d --force-recreate`。备份 SQLite 时停止 API 或使用 SQLite 在线备份命令，不能只复制活跃 WAL 数据库主文件。验证码属于敏感数据，应限制数据库备份访问并制定数据保留周期。
 
@@ -86,6 +87,7 @@ docker compose up -d --build
 | --- | --- |
 | `POST /api/redeem` | `{ "key": "SMS-..." }` 兑换 / 恢复订单 |
 | `POST /api/status` | 同上，查询订单与短信 |
+| `POST /api/cancel` | `{ "key": "SMS-..." }` 取消等待中的一次性接码（同步调上游 cancel） |
 | `GET /api/admin/services` | 可选平台，`?type=verification` 或 `?type=nonrenewable`（默认 verification） |
 | `GET /api/admin/keys` | 分页密钥列表（page、pageSize、search、state） |
 | `POST /api/admin/keys` | `{ "service": "上游真实名称", "count": 10, "brandPrefix": "RELAY", "type": "verification\|nonrenewable", "duration": "thirtyDay" }`（`duration` 仅租用需要） |
@@ -96,9 +98,9 @@ docker compose up -d --build
 
 ## 数据库结构
 
-`keys` 表的关键列：`reservation_type`（`verification` / `nonrenewable` / `renewable`）、`duration`（租用时长，接码为空）、`reservation_id`（上游订单 ID，接码与租用共用同一 ID 空间，因此共用一列和 `reservation_unique` 部分唯一索引）、`state`、`phone`、`code`、`message`、`ends_at`、`retries`。`code` / `message` 只服务于接码（核销必需）；**租用的短信不存任何表**，所以库里没有租用验证码。
+`keys` 表的关键列：`reservation_type`（`verification` / `nonrenewable` / `renewable`）、`duration`（租用时长，接码为空）、`reservation_id`（上游订单 ID，接码与租用共用同一 ID 空间，因此共用一列和 `reservation_unique` 部分唯一索引）、`state`、`phone`、`code`、`message`、`ends_at`、`retries`、`cancels`。`code` / `message` 只服务于接码（核销必需）；**租用的短信不存任何表**，所以库里没有租用验证码。
 
-`openDB` 内联迁移可直接升级旧库：`verification_id` 会重命名为 `reservation_id`（索引同步重建为 `reservation_unique`），并补齐 `reservation_type`、`duration`、`full_key`、`retries`。旧记录默认 `reservation_type='verification'`。
+`openDB` 内联迁移可直接升级旧库：`verification_id` 会重命名为 `reservation_id`（索引同步重建为 `reservation_unique`），并补齐 `reservation_type`、`duration`、`full_key`、`retries`、`cancels`。旧记录默认 `reservation_type='verification'`。
 
 ## 验证
 

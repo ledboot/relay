@@ -82,6 +82,8 @@ type Provider interface {
 	Create(ctx context.Context, req PurchaseRequest, idempotencyKey string) (Reservation, error)
 	// Get returns the current state, and for verifications the messages received so far.
 	Get(ctx context.Context, reservationType, id string) (Reservation, []SMS, error)
+	// Cancel attempts to cancel an active verification upstream.
+	Cancel(ctx context.Context, id string) error
 }
 
 // UpstreamError retains the documented error fields without logging raw responses.
@@ -305,4 +307,12 @@ func (t *TV) Get(ctx context.Context, reservationType, id string) (Reservation, 
 	}
 	_, e = t.request(ctx, "GET", "/api/pub/v2/sms?reservationType="+url.QueryEscape(reservationType)+"&reservationId="+url.QueryEscape(id), "", nil, &messages)
 	return v, messages.Data, e
+}
+
+func (t *TV) Cancel(ctx context.Context, id string) error {
+	_, e := t.request(ctx, "POST", "/api/pub/v2/verifications/"+url.PathEscape(id)+"/cancel", "", nil, nil)
+	if e != nil {
+		slog.ErrorContext(ctx, "cancel verification error", "error", e.Error())
+	}
+	return e
 }

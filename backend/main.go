@@ -108,7 +108,7 @@ func (a *App) withinLimit(r *http.Request) bool {
 	}
 	coarse := "ip:" + ip
 	id, limit := coarse, a.limitPerMin
-	if r.Method == "POST" && (r.URL.Path == "/api/redeem" || r.URL.Path == "/api/status") {
+	if r.Method == "POST" && (r.URL.Path == "/api/redeem" || r.URL.Path == "/api/status" || r.URL.Path == "/api/cancel") {
 		if key := requestKey(r); key != "" {
 			id, limit = "cdk:"+digest(key), a.keyLimitPerMin
 		}
@@ -154,6 +154,9 @@ type Key struct {
 	// Retries counts completed retry purchases. Internal only: it decides the
 	// idempotency key, callers get the outcome through state and error codes.
 	Retries int `json:"-"`
+	// Cancels counts completed cancel-then-redeem cycles. Internal only: cancels do not
+	// consume MAX_RETRIES while still giving each re-purchase a distinct idempotency key.
+	Cancels int `json:"-"`
 	// Messages lists every SMS a rental has received, newest first. Verifications keep a
 	// single code in the key row instead, so the field stays empty for them.
 	Messages []Message `json:"messages,omitempty"`
@@ -166,11 +169,11 @@ type Message struct {
 	At      string `json:"at"`
 }
 
-const columns = "id,hint,service,reservation_type,duration,state,reservation_id,phone,code,message,ends_at,created_at,retries"
+const columns = "id,hint,service,reservation_type,duration,state,reservation_id,phone,code,message,ends_at,created_at,retries,cancels"
 
 func scan(s interface{ Scan(...any) error }) (Key, error) {
 	var k Key
-	e := s.Scan(&k.ID, &k.Hint, &k.Service, &k.ReservationType, &k.Duration, &k.State, &k.ReservationID, &k.Phone, &k.Code, &k.Message, &k.EndsAt, &k.CreatedAt, &k.Retries)
+	e := s.Scan(&k.ID, &k.Hint, &k.Service, &k.ReservationType, &k.Duration, &k.State, &k.ReservationID, &k.Phone, &k.Code, &k.Message, &k.EndsAt, &k.CreatedAt, &k.Retries, &k.Cancels)
 	return k, e
 }
 
@@ -184,6 +187,15 @@ func purchaseKey(hash string, retries int) string {
 		return hash
 	}
 	return digest(fmt.Sprintf("%s:retry:%d", hash, retries))
+}
+
+// attemptKey extends purchaseKey with cancel-and-redeem cycles so user cancellations allow
+// fresh purchases without consuming MAX_RETRIES.
+func attemptKey(hash string, retries, cancels int) string {
+	if cancels <= 0 {
+		return purchaseKey(hash, retries)
+	}
+	return digest(fmt.Sprintf("%s:retry:%d:cancel:%d", hash, retries, cancels))
 }
 func digest(s string) string {
 	h := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(s))))
@@ -264,6 +276,7 @@ func migrate(db *sql.DB) error {
 		{"duration", "TEXT NOT NULL DEFAULT ''"},
 		{"full_key", "TEXT NOT NULL DEFAULT ''"},
 		{"retries", "INTEGER NOT NULL DEFAULT 0"},
+		{"cancels", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		ok, err := hasColumn(db, c.name)
 		if err != nil {
@@ -333,6 +346,7 @@ func (a *App) routes() http.Handler {
 	m.GET("/api/health", func(c *gin.Context) { reply(c.Writer, 200, gin.H{"status": "ok"}) })
 	m.POST("/api/redeem", gin.WrapF(a.redeem))
 	m.POST("/api/status", gin.WrapF(a.status))
+	m.POST("/api/cancel", gin.WrapF(a.cancel))
 	m.POST("/api/webhooks/textverified", gin.WrapF(a.webhook))
 	admin := m.Group("/api/admin", a.adminAuth())
 	admin.GET("/services", gin.WrapF(a.adminAPI))
@@ -537,9 +551,26 @@ func (a *App) redeem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A canceled verification can be re-redeemed without counting against MAX_RETRIES.
+	if k.State == "canceled" && !isRental(k.ReservationType) {
+		_, e := a.db.Exec("UPDATE keys SET state='allocating',cancels=cancels+1,reservation_id='',phone='',ends_at='' WHERE id=? AND state='canceled'", k.ID)
+		if e != nil {
+			fail(w, 500, "兑换失败")
+			return
+		}
+		k, e = scan(a.db.QueryRow("SELECT "+columns+" FROM keys WHERE id=?", k.ID))
+		if e != nil {
+			fail(w, 500, "读取订单失败")
+			return
+		}
+		if k.State == "disabled" {
+			fail(w, 403, "CD Key 已禁用")
+			return
+		}
+	}
 	if k.State == "allocating" { // Stable purchase key survives retries, concurrent requests and process restarts.
 		req := PurchaseRequest{Service: k.Service, Type: k.ReservationType, Duration: k.Duration}
-		v, e := a.provider.Create(r.Context(), req, purchaseKey(hash, k.Retries))
+		v, e := a.provider.Create(r.Context(), req, attemptKey(hash, k.Retries, k.Cancels))
 		if e != nil {
 			slog.WarnContext(r.Context(), "purchase pending", "service", k.Service, "type", k.ReservationType, "key_id", k.ID, "request_id", cRequestID(r), "error", e.Error())
 			status, message := purchaseFailure(e)
@@ -611,6 +642,88 @@ func (a *App) status(w http.ResponseWriter, r *http.Request) {
 	}
 	reply(w, 200, k)
 }
+
+func cancelConflictMessage(state string) string {
+	switch state {
+	case "used":
+		return "验证码已收到，订单无法取消"
+	case "timed_out":
+		return "订单已超时，无需取消，可直接重新兑换"
+	case "expired":
+		return "订单已结束，无法取消"
+	case "refunded":
+		return "订单已退款，无法取消"
+	case "reported":
+		return "订单已举报，无法取消"
+	case "ready":
+		return "密钥尚未兑换，无需取消"
+	case "allocating":
+		return "号码正在申请中，暂无法取消"
+	default:
+		return "当前状态不支持取消"
+	}
+}
+
+func (a *App) cancel(w http.ResponseWriter, r *http.Request) {
+	k, _, ok := a.readKey(w, r)
+	if !ok {
+		return
+	}
+	if isRental(k.ReservationType) {
+		fail(w, 400, "租用订单不支持取消")
+		return
+	}
+	if k.State == "canceled" {
+		reply(w, 200, k)
+		return
+	}
+	if k.State != "waiting" || k.ReservationID == "" {
+		fail(w, 409, cancelConflictMessage(k.State))
+		return
+	}
+	if e := a.provider.Cancel(r.Context(), k.ReservationID); e != nil {
+		var upstream *UpstreamError
+		if errors.As(e, &upstream) && (upstream.Status == 400 || upstream.Status == 403 || upstream.Status == 404 || upstream.Status == 409) {
+			refreshed, re := a.refresh(r.Context(), k.ID)
+			if re != nil {
+				fail(w, 502, "取消未完成，且刷新订单状态失败，请稍后重试")
+				return
+			}
+			if refreshed.State == "canceled" {
+				reply(w, 200, refreshed)
+				return
+			}
+			if refreshed.State != "waiting" {
+				fail(w, 409, cancelConflictMessage(refreshed.State))
+				return
+			}
+			if upstream.Code != "" {
+				fail(w, 409, "上游暂不允许取消当前订单（"+upstream.Code+"），请稍后再试或等待超时")
+				return
+			}
+			fail(w, 409, "上游暂不允许取消当前订单，请稍后再试或等待超时")
+			return
+		}
+		slog.WarnContext(r.Context(), "cancel verification failed", "service", k.Service, "key_id", k.ID, "request_id", cRequestID(r), "error_type", errorType(e))
+		fail(w, 502, "上游取消请求暂时失败，请稍后重试")
+		return
+	}
+	_, e := a.db.Exec("UPDATE keys SET state='canceled' WHERE id=? AND state='waiting' AND reservation_id=?", k.ID, k.ReservationID)
+	if e != nil {
+		fail(w, 500, "保存取消状态失败")
+		return
+	}
+	updated, e := scan(a.db.QueryRow("SELECT "+columns+" FROM keys WHERE id=?", k.ID))
+	if e != nil {
+		fail(w, 500, "读取订单失败")
+		return
+	}
+	if updated.State != "canceled" {
+		fail(w, 409, cancelConflictMessage(updated.State))
+		return
+	}
+	reply(w, 200, updated)
+}
 func (a *App) refresh(ctx context.Context, id int64) (Key, error) {
 	k, e := scan(a.db.QueryRow("SELECT "+columns+" FROM keys WHERE id=?", id))
 	if e != nil {
@@ -648,7 +761,7 @@ func (a *App) refreshVerification(ctx context.Context, k Key) (Key, error) {
 	if e != nil {
 		return k, e
 	}
-	_, e = a.db.Exec("UPDATE keys SET phone=?,ends_at=? WHERE id=?", v.Number, v.EndsAt, k.ID)
+	_, e = a.db.Exec("UPDATE keys SET phone=?,ends_at=? WHERE id=? AND reservation_id=?", v.Number, v.EndsAt, k.ID, k.ReservationID)
 	if e != nil {
 		return k, e
 	}
@@ -674,7 +787,7 @@ func (a *App) refreshVerification(ctx context.Context, k Key) (Key, error) {
 			state = "reported"
 		}
 	}
-	_, e = a.db.Exec("UPDATE keys SET phone=?,ends_at=?,state=?,code=?,message=? WHERE id=? AND state IN ('waiting','expired')", v.Number, v.EndsAt, state, code, message, k.ID)
+	_, e = a.db.Exec("UPDATE keys SET phone=?,ends_at=?,state=?,code=?,message=? WHERE id=? AND reservation_id=? AND state IN ('waiting','expired')", v.Number, v.EndsAt, state, code, message, k.ID, k.ReservationID)
 	if e != nil {
 		return k, e
 	}

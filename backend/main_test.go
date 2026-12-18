@@ -22,6 +22,8 @@ const fakeRentalCreated = "2026-10-16T09:00:00Z"
 type fakeProvider struct {
 	mu        sync.Mutex
 	purchases map[string]string
+	canceled  []string
+	cancelErr error
 	sms       []SMS
 	fail      bool
 	// rentalSMS is what Get reports for rentals; rentals keep every message.
@@ -68,7 +70,19 @@ func (f *fakeProvider) Get(_ context.Context, reservationType, id string) (Reser
 		}
 		return Reservation{ID: id, Number: "15555550200", State: state, EndsAt: "2099-01-01T00:00:00Z", CreatedAt: fakeRentalCreated}, f.rentalSMS, nil
 	}
-	return Reservation{ID: "v1", Number: "15555550100", State: "verificationPending"}, f.sms, nil
+	if id == "" {
+		id = "v1"
+	}
+	return Reservation{ID: id, Number: "15555550100", State: "verificationPending"}, f.sms, nil
+}
+func (f *fakeProvider) Cancel(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cancelErr != nil {
+		return f.cancelErr
+	}
+	f.canceled = append(f.canceled, id)
+	return nil
 }
 func fixture(t *testing.T) (*App, *fakeProvider, string) {
 	t.Helper()

@@ -79,7 +79,7 @@ func (a *App) listKeys(w http.ResponseWriter, r *http.Request) {
 	items := []adminKey{}
 	for rows.Next() {
 		var k adminKey
-		if err = rows.Scan(&k.ID, &k.Hint, &k.Service, &k.ReservationType, &k.Duration, &k.State, &k.ReservationID, &k.Phone, &k.Code, &k.Message, &k.EndsAt, &k.CreatedAt, &k.Retries, &k.FullKey); err != nil {
+		if err = rows.Scan(&k.ID, &k.Hint, &k.Service, &k.ReservationType, &k.Duration, &k.State, &k.ReservationID, &k.Phone, &k.Code, &k.Message, &k.EndsAt, &k.CreatedAt, &k.Retries, &k.Cancels, &k.FullKey); err != nil {
 			fail(w, 500, "数据库读取失败")
 			return
 		}
