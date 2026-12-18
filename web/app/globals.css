@@ -38,4 +38,16 @@
 .message .sms{margin:0}
 /* 接收会话的继续/退出按钮并排，窄屏换行 */
 .actions{display:flex;gap:10px;margin-top:14px}.actions .primary,.actions .secondary{flex:1;justify-content:center}
-@media(max-width:400px){.actions{flex-wrap:wrap}}
+@media(max-width:400px){.actions,.modal-actions{flex-wrap:wrap}}
+
+/* 退出接收二次确认弹窗 */
+.modal-backdrop{position:fixed;inset:0;background:rgba(24,45,41,.45);backdrop-filter:blur(2px);display:grid;place-items:center;padding:20px;z-index:50}
+.modal-card{width:100%;max-width:420px;background:white;border:1px solid var(--line);border-radius:16px;padding:26px;box-shadow:0 20px 60px rgba(24,45,41,.18)}
+.modal-icon{width:42px;height:42px;border-radius:12px;background:#eaf4ef;color:var(--green);display:grid;place-items:center;margin-bottom:16px}
+.modal-icon.danger{background:#fff2ef;color:#b93822}
+.modal-card h3{font-size:18px;margin-bottom:10px}
+.modal-card p{font-size:13px;line-height:1.75;margin-bottom:22px}
+.danger{border:0;color:white;background:#c2412d;border-radius:9px;padding:12px 18px;display:flex;align-items:center;justify-content:center;gap:8px;font-weight:500;white-space:nowrap}
+.danger:hover:not(:disabled){background:#a33220}
+.modal-actions{display:flex;gap:10px}
+.modal-actions .secondary,.modal-actions .primary,.modal-actions .danger{flex:1;justify-content:center;padding:12px 18px}

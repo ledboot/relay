@@ -10,6 +10,8 @@ import {
   Smartphone,
   LoaderCircle,
   RefreshCw,
+  AlertTriangle,
+  LogOut,
 } from "lucide-react";
 type Message = { code: string; content: string; at: string };
 type Order = {
@@ -70,6 +72,7 @@ export default function Home() {
   const [order, setOrder] = useState<Order | null>(null);
   const [busy, setBusy] = useState(false);
   const [canceling, setCanceling] = useState(false);
+  const [confirmExit, setConfirmExit] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
   // watching 表示页面正在自动接收；expiry 是展示用的到期时间（接码），until 是本页
@@ -117,6 +120,7 @@ export default function Home() {
   async function redeem() {
     if (!key.trim() || busy || canceling) return;
     setBusy(true);
+    setConfirmExit(false);
     setError("");
     setOrder(null);
     setActive("");
@@ -136,6 +140,7 @@ export default function Home() {
   async function resume() {
     if (!active || busy || canceling) return;
     setBusy(true);
+    setConfirmExit(false);
     setError("");
     try {
       const d = await request("status", active);
@@ -148,14 +153,23 @@ export default function Home() {
     }
   }
   function clearSession() {
+    setConfirmExit(false);
     setWatching(false);
     setOrder(null);
     setActive("");
     setKey("");
     setError("");
   }
-  // 退出本次接收：一次性接码等待中会同步取消上游订单，租用或其它状态只清理本页接收。
-  async function exit() {
+  function requestExit() {
+    if (busy || canceling) return;
+    if (order?.state === "waiting" || order?.state === "rental_active") {
+      setConfirmExit(true);
+      return;
+    }
+    clearSession();
+  }
+  // 确认退出：一次性接码等待中会同步取消上游订单，租用或其它状态只清理本页接收。
+  async function confirmExitAction() {
     if (busy || canceling) return;
     if (!rental && order?.state === "waiting" && active) {
       setCanceling(true);
@@ -183,6 +197,7 @@ export default function Home() {
         }
       } finally {
         setCanceling(false);
+        setConfirmExit(false);
       }
       return;
     }
@@ -217,10 +232,26 @@ export default function Home() {
   useEffect(() => {
     if (watching && until && tick >= until) setWatching(false);
   }, [watching, until, tick]);
+  useEffect(() => {
+    if (confirmExit && order?.state !== "waiting" && order?.state !== "rental_active") {
+      setConfirmExit(false);
+    }
+  }, [confirmExit, order?.state]);
+  useEffect(() => {
+    if (!confirmExit) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !canceling) {
+        setConfirmExit(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmExit, canceling]);
   async function retry() {
     // 用已兑换的密钥重试，不受输入框后续修改影响。
     if (!active || busy || canceling) return;
     setBusy(true);
+    setConfirmExit(false);
     setError("");
     try {
       const d = await request("redeem", active);
@@ -456,7 +487,7 @@ export default function Home() {
                       )}{" "}
                       {busy ? "正在查询…" : "继续接收"}
                     </button>
-                    <button className="secondary" onClick={exit} disabled={busy || canceling}>
+                    <button className="secondary" onClick={requestExit} disabled={busy || canceling}>
                       {!rental && canceling ? (
                         <>
                           <LoaderCircle className="spin" size={17} /> 正在取消订单…
@@ -470,7 +501,7 @@ export default function Home() {
               )}
               {watching && (order.state === "waiting" || order.state === "rental_active") && (
                 <div className="actions">
-                  <button className="secondary" onClick={exit} disabled={busy || canceling}>
+                  <button className="secondary" onClick={requestExit} disabled={busy || canceling}>
                     {!rental && canceling ? (
                       <>
                         <LoaderCircle className="spin" size={17} /> 正在取消订单…
@@ -498,7 +529,6 @@ export default function Home() {
               {order.state === "refunded" && <p>上游订单已退款，请联系管理员处理卡密。</p>}
               {order.state === "canceled" && (
                 <div className="retry">
-                  <p className="muted">本次号码已取消，上游订单已同步取消。</p>
                   <p>你的 CD Key 仍然有效，可以直接重新兑换一个新号码。</p>
                   <div className="actions">
                     <button className="primary" onClick={retry} disabled={busy || canceling}>
@@ -559,6 +589,60 @@ export default function Home() {
       <footer>
         <span>© {new Date().getFullYear()} Relay. 短信验证服务</span>
       </footer>
+      {confirmExit && order && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!canceling) setConfirmExit(false);
+          }}
+        >
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="exit-confirm-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className={rental ? "modal-icon" : "modal-icon danger"}>
+              {rental ? <LogOut size={20} /> : <AlertTriangle size={22} />}
+            </div>
+            <h3 id="exit-confirm-title">
+              {rental ? "确认退出本次接收？" : "确认退出并取消本次接码？"}
+            </h3>
+            <p className="muted">
+              {rental
+                ? "退出仅关闭当前页面的自动接收，不会取消租用号码。有效期内重新输入同一枚 CD Key 即可继续查看短信。"
+                : "退出后会取消本次接码，当前号码将无法继续接收验证码。取消后你的 CD Key 仍然有效，可重新兑换新号码。"}
+            </p>
+            <div className="modal-actions">
+              <button
+                className="secondary"
+                onClick={() => {
+                  if (!canceling) setConfirmExit(false);
+                }}
+                disabled={canceling}
+              >
+                {rental ? "留在当前页" : "继续等待"}
+              </button>
+              <button
+                className={rental ? "primary" : "danger"}
+                onClick={confirmExitAction}
+                disabled={busy || canceling}
+              >
+                {!rental && canceling ? (
+                  <>
+                    <LoaderCircle className="spin" size={17} /> 正在取消订单…
+                  </>
+                ) : rental ? (
+                  "确认退出"
+                ) : (
+                  "确认取消"
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }
