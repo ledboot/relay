@@ -91,7 +91,7 @@ docker compose up -d --build
 | `GET /api/admin/services` | 可选平台，`?type=verification` 或 `?type=nonrenewable`（默认 verification） |
 | `GET /api/admin/keys` | 分页密钥列表（page、pageSize、search、state） |
 | `POST /api/admin/keys` | `{ "service": "上游真实名称", "count": 10, "brandPrefix": "RELAY", "type": "verification\|nonrenewable", "duration": "thirtyDay" }`（`duration` 仅租用需要） |
-| `POST /api/admin/disable` | `{ "id": 1 }` 禁用未兑换密钥 |
+| `POST /api/admin/disable` | `{ "id": 1 }` 禁用未兑换或接码超时密钥 |
 | `POST /api/webhooks/textverified` | 上游签名回调 |
 
 管理接口要求 `Authorization: Bearer <ADMIN_TOKEN>`。用户接口将 CD Key 作为访问凭据，避免把密钥放在 URL 中。没有用户注册或支付系统。`/api/redeem` 与 `/api/status` 的响应包含 `reservationType` 与 `duration`，前台据此区分接码与租用；接码响应带单个 `code` / `message`，租用响应带 `messages`（从上游实时读出，最新的在前，最多 20 条），两者的 `phone` 与 `endsAt` 都可用。

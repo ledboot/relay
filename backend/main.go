@@ -466,14 +466,14 @@ func (a *App) adminAPI(w http.ResponseWriter, r *http.Request) {
 		if !decode(w, r, &b) {
 			return
 		}
-		res, e := a.db.Exec("UPDATE keys SET state='disabled' WHERE id=? AND state='ready'", b.ID)
+		res, e := a.db.Exec("UPDATE keys SET state='disabled' WHERE id=? AND state IN ('ready','timed_out')", b.ID)
 		if e != nil {
 			fail(w, 500, "操作失败")
 			return
 		}
 		n, _ := res.RowsAffected()
 		if n == 0 {
-			fail(w, 409, "只能禁用未兑换的 CD Key")
+			fail(w, 409, "只能禁用未兑换或接码超时的 CD Key")
 			return
 		}
 		reply(w, 200, map[string]bool{"ok": true})
