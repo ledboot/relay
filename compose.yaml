@@ -1,7 +1,7 @@
 services:
   relay-api:
     container_name: relay-api
-    build: ./backend
+    image: ${RELAY_API_IMAGE:-ghcr.io/ledboot/relay-api:latest}
     env_file: .env
     environment:
       LISTEN_ADDR: 0.0.0.0:8080
@@ -13,7 +13,7 @@ services:
     restart: unless-stopped
   relay-web:
     container_name: relay-web
-    build: ./web
+    image: ${RELAY_WEB_IMAGE:-ghcr.io/ledboot/relay-web:latest}
     environment:
       ADMIN_PATH: ${ADMIN_PATH:-/console}
       API_INTERNAL_URL: http://relay-api:8080
