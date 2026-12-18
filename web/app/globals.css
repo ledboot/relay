@@ -51,3 +51,8 @@
 .danger:hover:not(:disabled){background:#a33220}
 .modal-actions{display:flex;gap:10px}
 .modal-actions .secondary,.modal-actions .primary,.modal-actions .danger{flex:1;justify-content:center;padding:12px 18px}
+
+.row-actions{display:inline-flex;align-items:center;gap:12px}
+.text-button{padding:0}.text-button:hover:not(:disabled){text-decoration:underline}.text-button.reset{color:var(--green)}
+.modal-card p strong{color:var(--ink)}
+.modal-key{display:block;margin-top:10px;padding:8px 10px;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-size:11px;word-break:break-all;color:var(--ink)}

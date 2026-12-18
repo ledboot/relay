@@ -55,27 +55,40 @@ func TestTimedOutKeyRetriesWithNewPurchase(t *testing.T) {
 	}
 }
 
-func TestRetryCapStopsPurchasing(t *testing.T) {
+func TestTimedOutRetriesAreUnlimited(t *testing.T) {
 	a, f, key := fixture(t)
+	a.maxRetries = 0
 	p := &stateProvider{fakeProvider: f, state: "verificationTimedOut"}
 	a.provider = p
-	call(a, "/api/redeem", key)
-	p.state = "verificationPending"
-	call(a, "/api/redeem", key) // 用掉唯一一次重试
-	if len(f.purchases) != 2 {
-		t.Fatalf("应有两次购买，实际 %d 次", len(f.purchases))
+	hash := digest(key)
+
+	if w := call(a, "/api/redeem", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"timed_out"`) {
+		t.Fatalf("首次兑换前置条件失败：%d %s", w.Code, w.Body.String())
 	}
-	a.db.Exec("UPDATE keys SET state='timed_out'")
-	w := call(a, "/api/redeem", key)
-	if w.Code != 409 || !strings.Contains(w.Body.String(), "重新兑换次数已用完") {
-		t.Fatalf("未拦住超出上限的重试：%d %s", w.Code, w.Body.String())
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		p.state = "verificationTimedOut"
+		if attempt == 3 {
+			p.state = "verificationPending"
+		}
+		w := call(a, "/api/redeem", key)
+		if w.Code != 200 {
+			t.Fatalf("第 %d 次超时重兑失败：%d %s", attempt, w.Code, w.Body.String())
+		}
+		if _, ok := f.purchases[purchaseKey(hash, attempt)]; !ok {
+			t.Fatalf("第 %d 次超时重兑缺少派生幂等键", attempt)
+		}
 	}
-	if len(f.purchases) != 2 {
-		t.Fatal("超出上限后仍然购买")
+
+	if len(f.purchases) != 4 {
+		t.Fatalf("应有首次 + 3 次超时重兑共 4 次购买，实际 %d 次", len(f.purchases))
 	}
-	// CD Key 本身没有被禁用，管理员仍可查询该订单。
-	if w := call(a, "/api/status", key); w.Code != 200 {
-		t.Fatalf("订单变得不可查询：%d %s", w.Code, w.Body.String())
+	var retries, cancelUsed int
+	if e := a.db.QueryRow("SELECT retries,cancel_used FROM keys WHERE hash=?", hash).Scan(&retries, &cancelUsed); e != nil {
+		t.Fatal(e)
+	}
+	if retries != 3 || cancelUsed != 0 {
+		t.Fatalf("期望 retries=3 cancel_used=0，实际 retries=%d cancel_used=%d", retries, cancelUsed)
 	}
 }
 
@@ -109,14 +122,3 @@ func TestConcurrentRetryBuysOnce(t *testing.T) {
 	}
 }
 
-func TestRetryDisabledWhenMaxRetriesIsZero(t *testing.T) {
-	a, f, key := fixture(t)
-	a.maxRetries = 0
-	a.db.Exec("UPDATE keys SET state='timed_out',reservation_id='v1'")
-	if w := call(a, "/api/redeem", key); w.Code != 409 {
-		t.Fatalf("MAX_RETRIES=0 应保持人工处理流程：%d %s", w.Code, w.Body.String())
-	}
-	if len(f.purchases) != 0 {
-		t.Fatal("MAX_RETRIES=0 时仍然购买")
-	}
-}

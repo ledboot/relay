@@ -24,8 +24,8 @@ cd ..
 - 输入 CD Key 申请号码，使用号码向目标平台请求验证码；页面每 6 秒查询，Go 每 15 秒补偿同步所有等待订单及历史未区分原因的已结束订单，关闭页面后仍会更新。超时、取消、退款和举报分别保存并在前后台显示；超时以供应商返回的状态为准，不根据本地时钟推断。迟到的短信回调仍会保存验证码和原文。
 - 收到非空短信或验证码后核销；重复兑换返回原订单，不再次购买。
 - 申请时保存 `allocating` 状态，以密钥哈希作为固定 `Idempotency-Key`。请求级超时或数据库保存失败可再次兑换，重启后仍沿用同一购买标识。
-- 上游判定接码超时（`timed_out`，即这次没有收到验证码）时 CD Key 仍然有效：再次兑换会为该密钥购买一个新号码，最多 `MAX_RETRIES` 次（默认 1，`0` 表示关闭重试）。重试使用按次数派生的 `Idempotency-Key`，中断后可续购且不会重复扣费；次数用完后返回 409，转管理员补发。重新兑换会替换 `reservation_id`，被放弃的那次订单若之后才收到短信回调，将无法再匹配到该密钥。
-- 等待短信期间，用户可在前台点击「退出本次接收」（或暂停后的「退出」）主动取消当前接码订单：后端同步调用上游 `POST /api/pub/v2/verifications/{id}/cancel`，取消成功后将状态更新为 `canceled`；若上游拒绝（例如短信刚到达或暂不可取消），先从上游刷新真实状态再决定是否可取消。`canceled` 状态的接码 CD Key 仍然有效，可直接点击「重新兑换」购买新号码，且取消重兑**不计入 `MAX_RETRIES` 上限**（每次取消后使用独立派生的 `Idempotency-Key`）。租用订单的退出只结束本页接收，不取消上游订单。
+- 上游判定接码超时（`timed_out`，即这次没有收到验证码）时 CD Key 仍然有效：再次兑换会为该密钥购买一个新号码，**不限次数**（每次重试使用按 `retries` 次数派生的 `Idempotency-Key`，中断后可续购且不会重复扣费）。重新兑换会替换 `reservation_id`，被放弃的那次订单若之后才收到短信回调，将无法再匹配到该密钥。
+- 等待短信期间，用户可在前台点击「退出本次接收」（或暂停后的「退出」，带二次确认弹窗）主动取消当前接码订单：后端同步调用上游 `POST /api/pub/v2/verifications/{id}/cancel`，取消成功后将状态更新为 `canceled`；若上游拒绝（例如短信刚到达或暂不可取消），先从上游刷新真实状态再决定是否可取消。单枚一次性接码 CD Key 的主动取消次数受 `MAX_RETRIES` 限制（默认 `5` 次，`0` 表示关闭主动取消）；超限后返回 `409`，管理员可在后台点击「重置次数」恢复可用额度（清零 `cancel_used`，`MAX_RETRIES` 重新计算）。`canceled` 状态的接码 CD Key 仍然有效，可直接点击「重新兑换」购买新号码（每次取消重兑使用单调递增的 `cancels` 派生 `Idempotency-Key`）。租用订单的退出只结束本页接收，不取消上游订单。
 - 号码过期或取消且无短信标记 `expired`，不自动发起新的付费购买；由管理员核查后另发新密钥。上游拒绝申请或幂等购买过期的密钥会保留申请中状态，也需管理员核查后补发，避免在结果不明确时再次扣费。取消、退款和举报同样不自动重试。上游以 400/403/404 明确拒绝的申请（价格上限、无库存等）与非确定性的超时分开报告，前者提示联系管理员，后者提示稍后重新兑换，重试同一请求不会再失败一次。
 - 并非所有平台始终有库存，平台名称由上游返回，目标平台是否接受号码由该平台决定。
 
@@ -94,15 +94,16 @@ docker compose pull && docker compose up -d
 | `GET /api/admin/keys` | 分页密钥列表（page、pageSize、search、state） |
 | `POST /api/admin/keys` | `{ "service": "上游真实名称", "count": 10, "brandPrefix": "RELAY", "type": "verification\|nonrenewable", "duration": "thirtyDay" }`（`duration` 仅租用需要） |
 | `POST /api/admin/disable` | `{ "id": 1 }` 禁用未兑换或接码超时密钥 |
+| `POST /api/admin/reset-retries` | `{ "id": 1 }` 重置接码密钥的主动取消次数（`cancel_used` 归零，重新按 `MAX_RETRIES` 计算） |
 | `POST /api/webhooks/textverified` | 上游签名回调 |
 
 管理接口要求 `Authorization: Bearer <ADMIN_TOKEN>`。用户接口将 CD Key 作为访问凭据，避免把密钥放在 URL 中。没有用户注册或支付系统。`/api/redeem` 与 `/api/status` 的响应包含 `reservationType` 与 `duration`，前台据此区分接码与租用；接码响应带单个 `code` / `message`，租用响应带 `messages`（从上游实时读出，最新的在前，最多 20 条），两者的 `phone` 与 `endsAt` 都可用。
 
 ## 数据库结构
 
-`keys` 表的关键列：`reservation_type`（`verification` / `nonrenewable` / `renewable`）、`duration`（租用时长，接码为空）、`reservation_id`（上游订单 ID，接码与租用共用同一 ID 空间，因此共用一列和 `reservation_unique` 部分唯一索引）、`state`、`phone`、`code`、`message`、`ends_at`、`retries`、`cancels`。`code` / `message` 只服务于接码（核销必需）；**租用的短信不存任何表**，所以库里没有租用验证码。
+`keys` 表的关键列：`reservation_type`（`verification` / `nonrenewable` / `renewable`）、`duration`（租用时长，接码为空）、`reservation_id`（上游订单 ID，接码与租用共用同一 ID 空间，因此共用一列和 `reservation_unique` 部分唯一索引）、`state`、`phone`、`code`、`message`、`ends_at`、`retries`（单调递增，用于超时重兑幂等键）、`cancels`（单调递增，用于取消重兑幂等键）、`cancel_used`（当前周期内已主动取消次数，受 `MAX_RETRIES` 限制，可在后台重置归零）。`code` / `message` 只服务于接码（核销必需）；**租用的短信不存任何表**，所以库里没有租用验证码。
 
-`openDB` 内联迁移可直接升级旧库：`verification_id` 会重命名为 `reservation_id`（索引同步重建为 `reservation_unique`），并补齐 `reservation_type`、`duration`、`full_key`、`retries`、`cancels`。旧记录默认 `reservation_type='verification'`。
+`openDB` 内联迁移可直接升级旧库：`verification_id` 会重命名为 `reservation_id`（索引同步重建为 `reservation_unique`），并补齐 `reservation_type`、`duration`、`full_key`、`retries`、`cancels`、`cancel_used`。旧记录默认 `reservation_type='verification'`。
 
 ## 验证
 

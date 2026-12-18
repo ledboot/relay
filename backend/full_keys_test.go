@@ -74,10 +74,10 @@ func TestFullKeyMigration(t *testing.T) {
 			t.Fatal(err)
 		}
 		var full, kind, duration, reservation string
-		var cancels int
-		err = db.QueryRow("SELECT full_key,reservation_type,duration,reservation_id,cancels FROM keys WHERE hash='old-hash'").Scan(&full, &kind, &duration, &reservation, &cancels)
-		if err != nil || full != "" || kind != TypeVerification || duration != "" || reservation != "v-legacy" || cancels != 0 {
-			t.Fatalf("legacy migration failed: %v %q %q %q %q %d", err, full, kind, duration, reservation, cancels)
+		var cancels, cancelUsed int
+		err = db.QueryRow("SELECT full_key,reservation_type,duration,reservation_id,cancels,cancel_used FROM keys WHERE hash='old-hash'").Scan(&full, &kind, &duration, &reservation, &cancels, &cancelUsed)
+		if err != nil || full != "" || kind != TypeVerification || duration != "" || reservation != "v-legacy" || cancels != 0 || cancelUsed != 0 {
+			t.Fatalf("legacy migration failed: %v %q %q %q %q %d %d", err, full, kind, duration, reservation, cancels, cancelUsed)
 		}
 		var newIndex, oldIndex int
 		db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='reservation_unique'").Scan(&newIndex)

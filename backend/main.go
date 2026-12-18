@@ -154,9 +154,12 @@ type Key struct {
 	// Retries counts completed retry purchases. Internal only: it decides the
 	// idempotency key, callers get the outcome through state and error codes.
 	Retries int `json:"-"`
-	// Cancels counts completed cancel-then-redeem cycles. Internal only: cancels do not
-	// consume MAX_RETRIES while still giving each re-purchase a distinct idempotency key.
+	// Cancels counts completed cancel-then-redeem cycles. Internal only: cancels stays
+	// monotonic so each re-purchase after a cancellation uses a distinct idempotency key.
 	Cancels int `json:"-"`
+	// CancelUsed counts user-initiated cancellations in the current quota window.
+	// Resetting it restores MAX_RETRIES while Cancels stays monotonic for idempotency keys.
+	CancelUsed int `json:"-"`
 	// Messages lists every SMS a rental has received, newest first. Verifications keep a
 	// single code in the key row instead, so the field stays empty for them.
 	Messages []Message `json:"messages,omitempty"`
@@ -169,11 +172,11 @@ type Message struct {
 	At      string `json:"at"`
 }
 
-const columns = "id,hint,service,reservation_type,duration,state,reservation_id,phone,code,message,ends_at,created_at,retries,cancels"
+const columns = "id,hint,service,reservation_type,duration,state,reservation_id,phone,code,message,ends_at,created_at,retries,cancels,cancel_used"
 
 func scan(s interface{ Scan(...any) error }) (Key, error) {
 	var k Key
-	e := s.Scan(&k.ID, &k.Hint, &k.Service, &k.ReservationType, &k.Duration, &k.State, &k.ReservationID, &k.Phone, &k.Code, &k.Message, &k.EndsAt, &k.CreatedAt, &k.Retries, &k.Cancels)
+	e := s.Scan(&k.ID, &k.Hint, &k.Service, &k.ReservationType, &k.Duration, &k.State, &k.ReservationID, &k.Phone, &k.Code, &k.Message, &k.EndsAt, &k.CreatedAt, &k.Retries, &k.Cancels, &k.CancelUsed)
 	return k, e
 }
 
@@ -277,6 +280,7 @@ func migrate(db *sql.DB) error {
 		{"full_key", "TEXT NOT NULL DEFAULT ''"},
 		{"retries", "INTEGER NOT NULL DEFAULT 0"},
 		{"cancels", "INTEGER NOT NULL DEFAULT 0"},
+		{"cancel_used", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		ok, err := hasColumn(db, c.name)
 		if err != nil {
@@ -353,6 +357,7 @@ func (a *App) routes() http.Handler {
 	admin.GET("/keys", gin.WrapF(a.adminAPI))
 	admin.POST("/keys", gin.WrapF(a.adminAPI))
 	admin.POST("/disable", gin.WrapF(a.adminAPI))
+	admin.POST("/reset-retries", gin.WrapF(a.adminAPI))
 	return m
 }
 
@@ -477,6 +482,39 @@ func (a *App) adminAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(w, 200, map[string]bool{"ok": true})
+	case r.Method == "POST" && r.URL.Path == "/api/admin/reset-retries":
+		var b struct{ ID int64 }
+		if !decode(w, r, &b) {
+			return
+		}
+		var resType, state string
+		if err := a.db.QueryRow("SELECT reservation_type,state FROM keys WHERE id=?", b.ID).Scan(&resType, &state); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				fail(w, 404, "CD Key 不存在")
+				return
+			}
+			fail(w, 500, "操作失败")
+			return
+		}
+		if isRental(resType) {
+			fail(w, 409, "租用密钥不支持重置次数")
+			return
+		}
+		if state == "used" || state == "disabled" {
+			fail(w, 409, "已核销或已禁用的 CD Key 无法重置次数")
+			return
+		}
+		res, e := a.db.Exec("UPDATE keys SET cancel_used=0 WHERE id=? AND reservation_type=? AND state NOT IN ('used','disabled')", b.ID, TypeVerification)
+		if e != nil {
+			fail(w, 500, "操作失败")
+			return
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			fail(w, 409, "当前状态无法重置次数")
+			return
+		}
+		reply(w, 200, map[string]bool{"ok": true})
 	default:
 		fail(w, 404, "接口不存在")
 	}
@@ -526,32 +564,25 @@ func (a *App) redeem(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// A timed-out order never received an SMS, so the CD Key is still good: buy a fresh
-	// number for it. Bounded by MAX_RETRIES so a key stuck upstream cannot spend without
-	// limit. Cancelled, refunded and reported orders stay manual, as before.
+	// number for it without limit. Retries stays monotonic for distinct idempotency keys.
 	if k.State == "timed_out" {
-		res, e := a.db.Exec("UPDATE keys SET state='allocating',retries=retries+1 WHERE id=? AND state='timed_out' AND retries<?", k.ID, a.maxRetries)
+		_, e := a.db.Exec("UPDATE keys SET state='allocating',retries=retries+1 WHERE id=? AND state='timed_out'", k.ID)
 		if e != nil {
 			fail(w, 500, "兑换失败")
 			return
 		}
-		n, _ := res.RowsAffected()
 		k, e = scan(a.db.QueryRow("SELECT "+columns+" FROM keys WHERE id=?", k.ID))
 		if e != nil {
 			fail(w, 500, "读取订单失败")
 			return
 		}
-		switch {
-		case k.State == "disabled":
+		if k.State == "disabled" {
 			fail(w, 403, "CD Key 已禁用")
-			return
-		case n == 0 && k.State == "timed_out":
-			// 仍停在 timed_out 说明次数已用完；若并发请求已把订单推进到后续状态，
-			// 则不报错，直接返回当前订单。
-			fail(w, 409, "该 CD Key 的重新兑换次数已用完，请联系管理员处理")
 			return
 		}
 	}
-	// A canceled verification can be re-redeemed without counting against MAX_RETRIES.
+	// A canceled verification can be re-redeemed; the cancel limit is enforced in /api/cancel
+	// while cancels stays monotonic for distinct idempotency keys.
 	if k.State == "canceled" && !isRental(k.ReservationType) {
 		_, e := a.db.Exec("UPDATE keys SET state='allocating',cancels=cancels+1,reservation_id='',phone='',ends_at='' WHERE id=? AND state='canceled'", k.ID)
 		if e != nil {
@@ -681,6 +712,14 @@ func (a *App) cancel(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, cancelConflictMessage(k.State))
 		return
 	}
+	if a.maxRetries <= 0 {
+		fail(w, 409, "当前未开启主动取消功能，请等待验证码或联系管理员处理")
+		return
+	}
+	if k.CancelUsed >= a.maxRetries {
+		fail(w, 409, fmt.Sprintf("该 CD Key 的主动取消次数已达上限（%d 次），无法继续取消，请等待验证码或联系管理员重置次数", a.maxRetries))
+		return
+	}
 	if e := a.provider.Cancel(r.Context(), k.ReservationID); e != nil {
 		var upstream *UpstreamError
 		if errors.As(e, &upstream) && (upstream.Status == 400 || upstream.Status == 403 || upstream.Status == 404 || upstream.Status == 409) {
@@ -708,17 +747,22 @@ func (a *App) cancel(w http.ResponseWriter, r *http.Request) {
 		fail(w, 502, "上游取消请求暂时失败，请稍后重试")
 		return
 	}
-	_, e := a.db.Exec("UPDATE keys SET state='canceled' WHERE id=? AND state='waiting' AND reservation_id=?", k.ID, k.ReservationID)
+	res, e := a.db.Exec("UPDATE keys SET state='canceled',cancel_used=cancel_used+1 WHERE id=? AND state='waiting' AND reservation_id=? AND cancel_used<?", k.ID, k.ReservationID, a.maxRetries)
 	if e != nil {
 		fail(w, 500, "保存取消状态失败")
 		return
 	}
+	n, _ := res.RowsAffected()
 	updated, e := scan(a.db.QueryRow("SELECT "+columns+" FROM keys WHERE id=?", k.ID))
 	if e != nil {
 		fail(w, 500, "读取订单失败")
 		return
 	}
 	if updated.State != "canceled" {
+		if n == 0 && updated.State == "waiting" && updated.CancelUsed >= a.maxRetries {
+			fail(w, 409, fmt.Sprintf("该 CD Key 的主动取消次数已达上限（%d 次），无法继续取消，请等待验证码或联系管理员重置次数", a.maxRetries))
+			return
+		}
 		fail(w, 409, cancelConflictMessage(updated.State))
 		return
 	}
@@ -1017,8 +1061,8 @@ func main() {
 		slog.Error("invalid max rental price")
 		os.Exit(1)
 	}
-	// Extra paid purchases allowed for one CD Key whose number timed out. 0 disables retry.
-	maxRetries, e := strconv.Atoi(env("MAX_RETRIES", "1"))
+	// Maximum user-initiated cancellations allowed per verification CD Key before admin reset. 0 disables active cancel.
+	maxRetries, e := strconv.Atoi(env("MAX_RETRIES", "5"))
 	if e != nil || maxRetries < 0 {
 		slog.Error("invalid max retries")
 		os.Exit(1)

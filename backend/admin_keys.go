@@ -8,7 +8,8 @@ import (
 
 type adminKey struct {
 	Key
-	FullKey string `json:"fullKey"`
+	FullKey    string `json:"fullKey"`
+	CancelUsed int    `json:"cancelUsed"`
 }
 type keyStats struct {
 	Total   int `json:"total"`
@@ -79,7 +80,7 @@ func (a *App) listKeys(w http.ResponseWriter, r *http.Request) {
 	items := []adminKey{}
 	for rows.Next() {
 		var k adminKey
-		if err = rows.Scan(&k.ID, &k.Hint, &k.Service, &k.ReservationType, &k.Duration, &k.State, &k.ReservationID, &k.Phone, &k.Code, &k.Message, &k.EndsAt, &k.CreatedAt, &k.Retries, &k.Cancels, &k.FullKey); err != nil {
+		if err = rows.Scan(&k.ID, &k.Hint, &k.Service, &k.ReservationType, &k.Duration, &k.State, &k.ReservationID, &k.Phone, &k.Code, &k.Message, &k.EndsAt, &k.CreatedAt, &k.Retries, &k.Cancels, &k.CancelUsed, &k.FullKey); err != nil {
 			fail(w, 500, "数据库读取失败")
 			return
 		}
@@ -93,5 +94,5 @@ func (a *App) listKeys(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, items)
 		return
 	}
-	reply(w, 200, map[string]any{"items": items, "total": total, "page": page, "pageSize": size, "stats": stats})
+	reply(w, 200, map[string]any{"items": items, "total": total, "page": page, "pageSize": size, "stats": stats, "maxRetries": a.maxRetries})
 }

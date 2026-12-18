@@ -92,7 +92,7 @@ func fixture(t *testing.T) (*App, *fakeProvider, string) {
 	}
 	t.Cleanup(func() { db.Close() })
 	f := &fakeProvider{purchases: map[string]string{}}
-	a := &App{db: db, provider: f, admin: "test-admin", secret: "whsec_test", maxRetries: 1, maxRentalPrice: 30, limitPerMin: 120, keyLimitPerMin: 120, limiter: newLimiter(maxIdentities)}
+	a := &App{db: db, provider: f, admin: "test-admin", secret: "whsec_test", maxRetries: 5, maxRentalPrice: 30, limitPerMin: 120, keyLimitPerMin: 120, limiter: newLimiter(maxIdentities)}
 	key := randomKey("RELAY", "openai")
 	_, e = db.Exec("INSERT INTO keys(hash,hint,service) VALUES(?,?,?)", digest(key), "hint", "openai")
 	if e != nil {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -35,67 +36,97 @@ func (p *cancelStateProvider) Cancel(ctx context.Context, id string) error {
 	return p.fakeProvider.Cancel(ctx, id)
 }
 
-func TestCancelCallsUpstreamAndAllowsUnlimitedReRedeem(t *testing.T) {
-	a, f, key := fixture(t)
-	a.maxRetries = 0
-	hash := digest(key)
+func TestCancelEnforcesMaxRetriesAndIdempotency(t *testing.T) {
+	t.Run("enforces_cap_and_distinct_idempotency_keys", func(t *testing.T) {
+		a, f, key := fixture(t)
+		a.maxRetries = 2
+		hash := digest(key)
 
-	if w := call(a, "/api/redeem", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"waiting"`) {
-		t.Fatalf("initial redeem failed: %d %s", w.Code, w.Body.String())
-	}
+		if w := call(a, "/api/redeem", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"waiting"`) {
+			t.Fatalf("initial redeem failed: %d %s", w.Code, w.Body.String())
+		}
 
-	// Cancel calls upstream and updates state.
-	if w := call(a, "/api/cancel", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"canceled"`) {
-		t.Fatalf("cancel failed: %d %s", w.Code, w.Body.String())
-	}
-	if len(f.canceled) != 1 || f.canceled[0] != "v1" {
-		t.Fatalf("expected upstream cancel for v1, got %v", f.canceled)
-	}
+		// Cancel #1 calls upstream and consumes 1 quota.
+		if w := call(a, "/api/cancel", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"canceled"`) {
+			t.Fatalf("cancel 1 failed: %d %s", w.Code, w.Body.String())
+		}
+		if len(f.canceled) != 1 || f.canceled[0] != "v1" {
+			t.Fatalf("expected upstream cancel for v1, got %v", f.canceled)
+		}
 
-	// Repeat cancel is idempotent and does not call upstream again.
-	if w := call(a, "/api/cancel", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"canceled"`) {
-		t.Fatalf("repeat cancel failed: %d %s", w.Code, w.Body.String())
-	}
-	if len(f.canceled) != 1 {
-		t.Fatalf("repeat cancel should not hit upstream again: %v", f.canceled)
-	}
+		// Repeat cancel is idempotent and does not consume extra quota or call upstream.
+		if w := call(a, "/api/cancel", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"canceled"`) {
+			t.Fatalf("repeat cancel failed: %d %s", w.Code, w.Body.String())
+		}
+		if len(f.canceled) != 1 {
+			t.Fatalf("repeat cancel should not hit upstream again: %v", f.canceled)
+		}
 
-	// Re-redeem after cancel even when MAX_RETRIES=0.
-	if w := call(a, "/api/redeem", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"waiting"`) {
-		t.Fatalf("re-redeem 1 failed: %d %s", w.Code, w.Body.String())
-	}
-	if _, ok := f.purchases[attemptKey(hash, 0, 1)]; !ok {
-		t.Fatal("missing idempotency key for cancel cycle 1")
-	}
+		// Re-redeem 1 -> v2.
+		if w := call(a, "/api/redeem", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"waiting"`) {
+			t.Fatalf("re-redeem 1 failed: %d %s", w.Code, w.Body.String())
+		}
+		if _, ok := f.purchases[attemptKey(hash, 0, 1)]; !ok {
+			t.Fatal("missing idempotency key for cancel cycle 1")
+		}
 
-	// Second cancel and second re-redeem.
-	if w := call(a, "/api/cancel", key); w.Code != 200 {
-		t.Fatalf("second cancel failed: %d %s", w.Code, w.Body.String())
-	}
-	if len(f.canceled) != 2 || f.canceled[1] != "v2" {
-		t.Fatalf("expected upstream cancel for v2, got %v", f.canceled)
-	}
-	if w := call(a, "/api/redeem", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"waiting"`) {
-		t.Fatalf("re-redeem 2 failed: %d %s", w.Code, w.Body.String())
-	}
-	if _, ok := f.purchases[attemptKey(hash, 0, 2)]; !ok {
-		t.Fatal("missing idempotency key for cancel cycle 2")
-	}
-	if len(f.purchases) != 3 {
-		t.Fatalf("expected 3 purchases, got %d", len(f.purchases))
-	}
+		// Cancel #2 calls upstream and reaches cap (2/2).
+		if w := call(a, "/api/cancel", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"canceled"`) {
+			t.Fatalf("cancel 2 failed: %d %s", w.Code, w.Body.String())
+		}
+		if len(f.canceled) != 2 || f.canceled[1] != "v2" {
+			t.Fatalf("expected upstream cancel for v2, got %v", f.canceled)
+		}
 
-	var retries, cancels int
-	var reservationID string
-	if err := a.db.QueryRow("SELECT retries,cancels,reservation_id FROM keys WHERE hash=?", hash).Scan(&retries, &cancels, &reservationID); err != nil {
-		t.Fatal(err)
-	}
-	if retries != 0 || cancels != 2 || reservationID != "v3" {
-		t.Fatalf("unexpected row state: retries=%d cancels=%d reservation_id=%q", retries, cancels, reservationID)
-	}
+		// Re-redeem 2 -> v3.
+		if w := call(a, "/api/redeem", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"waiting"`) {
+			t.Fatalf("re-redeem 2 failed: %d %s", w.Code, w.Body.String())
+		}
+		if _, ok := f.purchases[attemptKey(hash, 0, 2)]; !ok {
+			t.Fatal("missing idempotency key for cancel cycle 2")
+		}
+
+		// Cancel #3 must be rejected with 409 before calling upstream Cancel.
+		if w := call(a, "/api/cancel", key); w.Code != 409 || !strings.Contains(w.Body.String(), "主动取消次数已达上限") {
+			t.Fatalf("expected 409 cancel cap, got %d %s", w.Code, w.Body.String())
+		}
+		if len(f.canceled) != 2 || len(f.purchases) != 3 {
+			t.Fatalf("unexpected upstream calls after cap: canceled=%v purchases=%d", f.canceled, len(f.purchases))
+		}
+
+		var state, reservationID string
+		var retries, cancels, cancelUsed int
+		if err := a.db.QueryRow("SELECT state,retries,cancels,cancel_used,reservation_id FROM keys WHERE hash=?", hash).Scan(&state, &retries, &cancels, &cancelUsed, &reservationID); err != nil {
+			t.Fatal(err)
+		}
+		if state != "waiting" || retries != 0 || cancels != 2 || cancelUsed != 2 || reservationID != "v3" {
+			t.Fatalf("unexpected row state: state=%q retries=%d cancels=%d cancel_used=%d reservation_id=%q", state, retries, cancels, cancelUsed, reservationID)
+		}
+	})
+
+	t.Run("disabled_when_max_retries_zero", func(t *testing.T) {
+		a, f, key := fixture(t)
+		a.maxRetries = 0
+		if w := call(a, "/api/redeem", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"waiting"`) {
+			t.Fatalf("initial redeem failed: %d %s", w.Code, w.Body.String())
+		}
+		if w := call(a, "/api/cancel", key); w.Code != 409 || !strings.Contains(w.Body.String(), "未开启主动取消") {
+			t.Fatalf("expected 409 when MAX_RETRIES=0, got %d %s", w.Code, w.Body.String())
+		}
+		if len(f.canceled) != 0 {
+			t.Fatalf("upstream cancel called when MAX_RETRIES=0: %v", f.canceled)
+		}
+		var state string
+		if err := a.db.QueryRow("SELECT state FROM keys WHERE hash=?", digest(key)).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if state != "waiting" {
+			t.Fatalf("expected waiting state, got %q", state)
+		}
+	})
 }
 
-func TestCancelDoesNotConsumeMaxRetries(t *testing.T) {
+func TestTimeoutDoesNotConsumeCancelCapAndWorksAfterCap(t *testing.T) {
 	a, f, key := fixture(t)
 	p := &cancelStateProvider{fakeProvider: f, state: "verificationPending"}
 	a.provider = p
@@ -105,37 +136,52 @@ func TestCancelDoesNotConsumeMaxRetries(t *testing.T) {
 	if w := call(a, "/api/redeem", key); w.Code != 200 {
 		t.Fatalf("redeem 1: %d %s", w.Code, w.Body.String())
 	}
-	if w := call(a, "/api/cancel", key); w.Code != 200 {
-		t.Fatalf("cancel: %d %s", w.Code, w.Body.String())
-	}
-	if w := call(a, "/api/redeem", key); w.Code != 200 {
-		t.Fatalf("redeem after cancel: %d %s", w.Code, w.Body.String())
-	}
 
-	// Now timeout happens on v2; MAX_RETRIES=1 must still allow one retry.
+	// Timeout on v1 does not consume cancel quota; re-redeem gives v2.
 	p.state = "verificationTimedOut"
 	if w := call(a, "/api/status", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"timed_out"`) {
-		t.Fatalf("status timeout: %d %s", w.Code, w.Body.String())
+		t.Fatalf("status timeout 1: %d %s", w.Code, w.Body.String())
 	}
 	p.state = "verificationPending"
 	if w := call(a, "/api/redeem", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"waiting"`) {
-		t.Fatalf("retry after timeout should succeed: %d %s", w.Code, w.Body.String())
+		t.Fatalf("re-redeem after timeout 1 failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Cancel v2 consumes the single cancel quota (1/1); re-redeem gives v3.
+	if w := call(a, "/api/cancel", key); w.Code != 200 {
+		t.Fatalf("cancel v2: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(a, "/api/redeem", key); w.Code != 200 {
+		t.Fatalf("redeem v3 after cancel: %d %s", w.Code, w.Body.String())
 	}
 	if _, ok := f.purchases[attemptKey(hash, 1, 1)]; !ok {
 		t.Fatal("missing idempotency key for (retries=1, cancels=1)")
 	}
 
-	// Another timeout hits MAX_RETRIES=1 limit.
-	p.state = "verificationTimedOut"
-	call(a, "/api/status", key)
-	if w := call(a, "/api/redeem", key); w.Code != 409 || !strings.Contains(w.Body.String(), "重新兑换次数已用完") {
-		t.Fatalf("expected 409 retry cap, got %d %s", w.Code, w.Body.String())
+	// Cancel v3 is rejected (1/1 used).
+	if w := call(a, "/api/cancel", key); w.Code != 409 {
+		t.Fatalf("expected 409 on second cancel, got %d %s", w.Code, w.Body.String())
 	}
 
-	var retries, cancels int
-	a.db.QueryRow("SELECT retries,cancels FROM keys WHERE hash=?", hash).Scan(&retries, &cancels)
-	if retries != 1 || cancels != 1 || len(f.purchases) != 3 {
-		t.Fatalf("unexpected counts: retries=%d cancels=%d purchases=%d", retries, cancels, len(f.purchases))
+	// Even after cancel quota is exhausted, timeout on v3 still allows re-redeem to v4.
+	p.state = "verificationTimedOut"
+	if w := call(a, "/api/status", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"timed_out"`) {
+		t.Fatalf("status timeout 2: %d %s", w.Code, w.Body.String())
+	}
+	p.state = "verificationPending"
+	if w := call(a, "/api/redeem", key); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"waiting"`) {
+		t.Fatalf("re-redeem after timeout 2 should succeed even when cancel quota exhausted: %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := f.purchases[attemptKey(hash, 2, 1)]; !ok {
+		t.Fatal("missing idempotency key for (retries=2, cancels=1)")
+	}
+
+	var retries, cancels, cancelUsed int
+	if err := a.db.QueryRow("SELECT retries,cancels,cancel_used FROM keys WHERE hash=?", hash).Scan(&retries, &cancels, &cancelUsed); err != nil {
+		t.Fatal(err)
+	}
+	if retries != 2 || cancels != 1 || cancelUsed != 1 || len(f.purchases) != 4 {
+		t.Fatalf("unexpected counts: retries=%d cancels=%d cancel_used=%d purchases=%d", retries, cancels, cancelUsed, len(f.purchases))
 	}
 }
 
@@ -367,5 +413,140 @@ func TestCancelUsesCDKeyRateLimitAndHidesFullKey(t *testing.T) {
 	a.db.Exec("INSERT INTO keys(hash,hint,service,state,reservation_id) VALUES(?,?,?,?,?)", digest(other), "hint", "openai", "waiting", "v99")
 	if w := post(a.routes(), "/api/cancel", `{"key":"`+other+`"}`, "1.2.3.4"); w.Code != 200 {
 		t.Fatalf("other key should not be rate-limited: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestAdminResetRetriesRestoresCancelQuota(t *testing.T) {
+	a, f, key := fixture(t)
+	a.maxRetries = 2
+	hash := digest(key)
+
+	// Exhaust 2 cancels (v1, v2) and sit on v3 waiting.
+	if w := call(a, "/api/redeem", key); w.Code != 200 {
+		t.Fatalf("redeem 1: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(a, "/api/cancel", key); w.Code != 200 {
+		t.Fatalf("cancel 1: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(a, "/api/redeem", key); w.Code != 200 {
+		t.Fatalf("redeem 2: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(a, "/api/cancel", key); w.Code != 200 {
+		t.Fatalf("cancel 2: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(a, "/api/redeem", key); w.Code != 200 {
+		t.Fatalf("redeem 3: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(a, "/api/cancel", key); w.Code != 409 {
+		t.Fatalf("expected 409 after exhausting 2 cancels, got %d %s", w.Code, w.Body.String())
+	}
+
+	var id int64
+	if err := a.db.QueryRow("SELECT id FROM keys WHERE hash=?", hash).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+
+	// Admin endpoint requires authorization.
+	unauthReq := httptest.NewRequest("POST", "/api/admin/reset-retries", strings.NewReader(`{"id":`+strconv.FormatInt(id, 10)+`}`))
+	unauthW := httptest.NewRecorder()
+	a.routes().ServeHTTP(unauthW, unauthReq)
+	if unauthW.Code != 401 {
+		t.Fatalf("expected 401 without auth, got %d", unauthW.Code)
+	}
+
+	// Reset quota via admin API.
+	resetReq := httptest.NewRequest("POST", "/api/admin/reset-retries", strings.NewReader(`{"id":`+strconv.FormatInt(id, 10)+`}`))
+	resetReq.Header.Set("Authorization", "Bearer test-admin")
+	resetW := httptest.NewRecorder()
+	a.routes().ServeHTTP(resetW, resetReq)
+	if resetW.Code != 200 || !strings.Contains(resetW.Body.String(), `"ok":true`) {
+		t.Fatalf("expected 200 on reset-retries, got %d %s", resetW.Code, resetW.Body.String())
+	}
+
+	// Paginated list exposes maxRetries=2 and cancelUsed=0 while DB cancels remains 2.
+	listReq := httptest.NewRequest("GET", "/api/admin/keys?page=1", nil)
+	listReq.Header.Set("Authorization", "Bearer test-admin")
+	listW := httptest.NewRecorder()
+	a.routes().ServeHTTP(listW, listReq)
+	if listW.Code != 200 {
+		t.Fatalf("admin list failed: %d %s", listW.Code, listW.Body.String())
+	}
+	var listResp struct {
+		Items      []adminKey `json:"items"`
+		MaxRetries int        `json:"maxRetries"`
+	}
+	if err := json.Unmarshal(listW.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if listResp.MaxRetries != 2 || len(listResp.Items) != 1 || listResp.Items[0].CancelUsed != 0 {
+		t.Fatalf("unexpected admin list payload: maxRetries=%d items=%+v", listResp.MaxRetries, listResp.Items)
+	}
+	var cancels, cancelUsed int
+	if err := a.db.QueryRow("SELECT cancels,cancel_used FROM keys WHERE id=?", id).Scan(&cancels, &cancelUsed); err != nil {
+		t.Fatal(err)
+	}
+	if cancels != 2 || cancelUsed != 0 {
+		t.Fatalf("expected cancels=2 cancel_used=0 after reset, got cancels=%d cancel_used=%d", cancels, cancelUsed)
+	}
+
+	// Fresh 2-cancel quota works with monotonic cancels (3 and 4) for distinct idempotency keys.
+	if w := call(a, "/api/cancel", key); w.Code != 200 {
+		t.Fatalf("cancel v3 after reset failed: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(a, "/api/redeem", key); w.Code != 200 {
+		t.Fatalf("redeem v4 after reset failed: %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := f.purchases[attemptKey(hash, 0, 3)]; !ok {
+		t.Fatal("missing idempotency key for cancel cycle 3")
+	}
+	if w := call(a, "/api/cancel", key); w.Code != 200 {
+		t.Fatalf("cancel v4 after reset failed: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(a, "/api/redeem", key); w.Code != 200 {
+		t.Fatalf("redeem v5 after reset failed: %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := f.purchases[attemptKey(hash, 0, 4)]; !ok {
+		t.Fatal("missing idempotency key for cancel cycle 4")
+	}
+	if w := call(a, "/api/cancel", key); w.Code != 409 {
+		t.Fatalf("expected 409 after exhausting reset quota, got %d %s", w.Code, w.Body.String())
+	}
+	if len(f.canceled) != 4 {
+		t.Fatalf("expected 4 upstream cancels total, got %v", f.canceled)
+	}
+
+	// Error cases: nonexistent -> 404; used/disabled/rental -> 409.
+	callAdminReset := func(targetID int64) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/api/admin/reset-retries", strings.NewReader(`{"id":`+strconv.FormatInt(targetID, 10)+`}`))
+		r.Header.Set("Authorization", "Bearer test-admin")
+		rec := httptest.NewRecorder()
+		a.routes().ServeHTTP(rec, r)
+		return rec
+	}
+	if w := callAdminReset(99999); w.Code != 404 {
+		t.Fatalf("expected 404 for nonexistent id, got %d %s", w.Code, w.Body.String())
+	}
+	for _, blockedState := range []string{"used", "disabled"} {
+		otherKey := randomKey("RELAY", "openai")
+		res, err := a.db.Exec("INSERT INTO keys(hash,hint,service,state) VALUES(?,?,?,?)", digest(otherKey), "hint", "openai", blockedState)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherID, _ := res.LastInsertId()
+		if w := callAdminReset(otherID); w.Code != 409 {
+			t.Fatalf("expected 409 for %s key, got %d %s", blockedState, w.Code, w.Body.String())
+		}
+	}
+	ra, _, rkey := rentalFixture(t)
+	var rid int64
+	if err := ra.db.QueryRow("SELECT id FROM keys WHERE hash=?", digest(rkey)).Scan(&rid); err != nil {
+		t.Fatal(err)
+	}
+	rReq := httptest.NewRequest("POST", "/api/admin/reset-retries", strings.NewReader(`{"id":`+strconv.FormatInt(rid, 10)+`}`))
+	rReq.Header.Set("Authorization", "Bearer test-admin")
+	rW := httptest.NewRecorder()
+	ra.routes().ServeHTTP(rW, rReq)
+	if rW.Code != 409 {
+		t.Fatalf("expected 409 for rental key, got %d %s", rW.Code, rW.Body.String())
 	}
 }
